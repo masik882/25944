@@ -97,6 +97,10 @@ sub run_test {
     my $received = do { local $/; <$result> };
     die "$task: output differs from the expected 200 uppercase bytes.\n"
         unless defined $received && (join '', sort split //, $received) eq $expected;
+
+    printf "Client 1 sent: %s\n", $payload;
+    printf "Client 2 sent: %s\n", $payload;
+    printf "Server output (both clients):\n%s\n", $received;
     return $elapsed;
 }
 
