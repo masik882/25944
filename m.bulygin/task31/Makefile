@@ -1,13 +1,17 @@
 CC = cc
 LIBS = -lsocket -lnsl
+PROGRAMS = server client client1 client2
 
-all: server client
+all: $(PROGRAMS)
 
-server: server.c
-	$(CC) server.c -o server $(LIBS)
+server: server.c socket_io.h Makefile
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ server.c $(LIBS)
 
-client: client.c
-	$(CC) client.c -o client $(LIBS)
+client: client.c socket_io.h Makefile
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ client.c $(LIBS)
+
+client1 client2: client
+	ln -sf client $@
 
 clean:
-	rm -f server client task31.sock
+	rm -f $(PROGRAMS) task31.sock

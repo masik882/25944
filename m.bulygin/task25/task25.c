@@ -15,7 +15,6 @@ int main(void)
     ssize_t i;
     size_t total;
     size_t length;
-    int status;
 
     const char *text =
         "Hello, World!\n"
@@ -83,12 +82,5 @@ int main(void)
     }
 
     close(fd[1]);
-
-    if (waitpid(pid, &status, 0) == -1)
-    {
-        perror("waitpid");
-        exit(1);
-    }
-
     return 0;
 }

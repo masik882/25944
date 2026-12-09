@@ -1,198 +1,291 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <aio.h>
+#include <ctype.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <ctype.h>
-#include <errno.h>
-#include <signal.h>
-#include <unistd.h>
-#include <aio.h>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 
-#define SOCKET_PATH "task32.sock"
+#include "socket_io.h"
+
 #define MAX_CLIENTS 64
 #define BUF_SIZE 256
 
-struct client
-{
-    volatile sig_atomic_t in_use;
+struct client {
     int fd;
+    int first_byte;
     struct aiocb cb;
-    char buffer[BUF_SIZE];
+    unsigned char buffer[BUF_SIZE];
 };
 
-struct client clients[MAX_CLIENTS];
+static struct client clients[MAX_CLIENTS];
+static volatile sig_atomic_t stop;
+static volatile sig_atomic_t wake_fd;
 
-int start_read(struct client *c)
+static void wake_server(int signal_number)
 {
-    memset(&c->cb, 0, sizeof(c->cb));
-    c->cb.aio_fildes = c->fd;
-    c->cb.aio_buf = c->buffer;
-    c->cb.aio_nbytes = BUF_SIZE;
-    c->cb.aio_offset = 0;
-    c->cb.aio_sigevent.sigev_notify = SIGEV_SIGNAL;
-    c->cb.aio_sigevent.sigev_signo = SIGRTMIN;
-    c->cb.aio_sigevent.sigev_value.sival_ptr = c;
-
-    return aio_read(&c->cb);
-}
-
-void close_client(struct client *c)
-{
-    close(c->fd);
-    c->in_use = 0;
-}
-
-void aio_handler(int sig, siginfo_t *info, void *context)
-{
-    struct client *c;
     int saved_errno = errno;
-    int err;
-    ssize_t n;
-    ssize_t i;
+    unsigned char notification = 1;
 
-    c = (struct client *)info->si_value.sival_ptr;
-
-    if (c == NULL || !c->in_use)
-    {
-        errno = saved_errno;
-        return;
-    }
-
-    err = aio_error(&c->cb);
-
-    if (err == EINPROGRESS)
-    {
-        errno = saved_errno;
-        return;
-    }
-
-    n = aio_return(&c->cb);
-
-    if (err == 0 && n > 0)
-    {
-        for (i = 0; i < n; i++)
-        {
-            c->buffer[i] = toupper((unsigned char)c->buffer[i]);
-        }
-
-        write(STDOUT_FILENO, c->buffer, n);
-
-        if (start_read(c) == -1)
-        {
-            close_client(c);
-        }
-    }
-    else
-    {
-        close_client(c);
-    }
-
+    (void)signal_number;
+    /* A full pipe already has a notification waiting for the main loop. */
+    (void)write(wake_fd, &notification, sizeof(notification));
     errno = saved_errno;
 }
 
-void stop_handler(int sig)
+static void stop_server(int signal_number)
 {
-    unlink(SOCKET_PATH);
-    _exit(0);
+    stop = 1;
+    wake_server(signal_number);
 }
 
-int main(void)
+static int set_nonblocking(int fd, int enabled)
 {
-    int listen_fd;
-    int client_fd;
-    struct sockaddr_un addr;
-    struct sigaction sa;
-    int i;
+    int flags = fcntl(fd, F_GETFL);
 
-    sa.sa_sigaction = aio_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    if (flags == -1)
+        return -1;
+    return fcntl(fd, F_SETFL, enabled ? flags | O_NONBLOCK : flags & ~O_NONBLOCK);
+}
 
-    if (sigaction(SIGRTMIN, &sa, NULL) == -1)
-    {
-        perror("sigaction");
-        exit(1);
+static int setup_signals(int fd)
+{
+    struct sigaction action = {0};
+
+    wake_fd = fd;
+    action.sa_handler = wake_server;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGRTMIN, &action, NULL) == -1)
+        return -1;
+    action.sa_handler = stop_server;
+    if (sigaction(SIGINT, &action, NULL) == -1 ||
+        sigaction(SIGTERM, &action, NULL) == -1 ||
+        sigaction(SIGHUP, &action, NULL) == -1 ||
+        signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+        return -1;
+    return 0;
+}
+
+static int start_read(struct client *client, size_t read_size)
+{
+    memset(&client->cb, 0, sizeof(client->cb));
+    client->cb.aio_fildes = client->fd;
+    client->cb.aio_buf = client->buffer;
+    client->cb.aio_nbytes = read_size;
+    client->cb.aio_sigevent.sigev_notify = SIGEV_SIGNAL;
+    client->cb.aio_sigevent.sigev_signo = SIGRTMIN;
+    return aio_read(&client->cb);
+}
+
+static void close_client(struct client *client)
+{
+    close(client->fd);
+    client->fd = -1;
+}
+
+/* Return 1 at EOF, 0 while the server may continue, and -1 on a fatal error. */
+static int finish_read(struct client *client, int demo, size_t read_size)
+{
+    int error = aio_error(&client->cb);
+    ssize_t count;
+    size_t start = 0;
+
+    if (error == EINPROGRESS)
+        return 0;
+    if (error == -1) {
+        perror("aio_error");
+        return -1;
+    }
+    count = aio_return(&client->cb);
+    if (error != 0 || count < 0) {
+        if (error != 0)
+            errno = error;
+        perror("aio read");
+        close_client(client);
+        return demo ? -1 : 0;
+    }
+    if (count == 0) {
+        close_client(client);
+        return 1;
     }
 
-    sa.sa_handler = stop_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
+    if (client->first_byte) {
+        unsigned char id = client->buffer[0];
 
-    if (sigaction(SIGINT, &sa, NULL) == -1 ||
-        sigaction(SIGTERM, &sa, NULL) == -1)
-    {
-        perror("sigaction");
-        exit(1);
+        client->first_byte = 0;
+        if (id == 1 || id == 2) {
+            fprintf(stderr, "[aio] Client %u connected (fd %d).\n",
+                    (unsigned int)id, client->fd);
+            start = 1;
+        }
     }
+    for (size_t i = start; i < (size_t)count; i++)
+        client->buffer[i] = (unsigned char)toupper(client->buffer[i]);
 
-    listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (listen_fd == -1)
-    {
-        perror("socket");
-        exit(1);
+    if (write_all(STDOUT_FILENO, client->buffer + start, (size_t)count - start) == -1) {
+        perror("write stdout");
+        return -1;
     }
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
-
-    unlink(SOCKET_PATH);
-
-    if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) == -1)
-    {
-        perror("bind");
-        close(listen_fd);
-        exit(1);
+    if (start_read(client, read_size) == -1) {
+        perror("aio_read");
+        close_client(client);
+        return demo ? -1 : 0;
     }
+    return 0;
+}
 
-    if (listen(listen_fd, 5) == -1)
-    {
-        perror("listen");
-        close(listen_fd);
-        unlink(SOCKET_PATH);
-        exit(1);
-    }
+static int serve(int listener, int notify_fd, int demo, int bytewise)
+{
+    struct pollfd fds[] = {{listener, POLLIN, 0}, {notify_fd, POLLIN, 0}};
+    size_t read_size = bytewise ? 1 : BUF_SIZE;
+    struct client *first_client = NULL;
+    int accepted = 0;
+    int finished = 0;
 
-    while (1)
-    {
-        client_fd = accept(listen_fd, NULL, NULL);
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        clients[i].fd = -1;
 
-        if (client_fd == -1)
-        {
-            if (errno == EINTR)
-                continue;
+    while (!stop) {
+        struct client *slot = NULL;
 
-            perror("accept");
-            break;
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (clients[i].fd == -1) {
+                slot = &clients[i];
+                break;
+            }
         }
 
-        for (i = 0; i < MAX_CLIENTS; i++)
-        {
-            if (!clients[i].in_use)
+        /* poll waits for connections and notifications. AIO reads client data. */
+        fds[0].events = slot && (!demo || accepted < 2) ? POLLIN : 0;
+        if (poll(fds, 2, -1) == -1) {
+            if (errno == EINTR)
+                continue;
+            perror("poll");
+            return EXIT_FAILURE;
+        }
+        if (stop)
+            break;
+
+        if (fds[1].revents & POLLIN) {
+            unsigned char notifications[128];
+
+            if (read(notify_fd, notifications, sizeof(notifications)) == -1 &&
+                errno != EINTR) {
+                perror("read AIO notifications");
+                return EXIT_FAILURE;
+            }
+            for (int i = 0; i < MAX_CLIENTS; i++) {
+                if (clients[i].fd != -1) {
+                    int result = finish_read(&clients[i], demo, read_size);
+
+                    if (result == -1)
+                        return EXIT_FAILURE;
+                    if (demo)
+                        finished += result;
+                }
+            }
+            if (demo && finished == 2)
                 break;
         }
 
-        if (i == MAX_CLIENTS)
-        {
-            fprintf(stderr, "Too many clients\n");
-            close(client_fd);
-            continue;
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            fprintf(stderr, "Listening socket failed.\n");
+            return EXIT_FAILURE;
         }
+        if (slot && (fds[0].revents & POLLIN)) {
+            int fd = accept(listener, NULL, NULL);
 
-        clients[i].fd = client_fd;
-        clients[i].in_use = 1;
+            if (fd == -1) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                    continue;
+                perror("accept");
+                return EXIT_FAILURE;
+            }
+            if (set_nonblocking(fd, 0) == -1) {
+                perror("fcntl client");
+                close(fd);
+                if (demo)
+                    return EXIT_FAILURE;
+                continue;
+            }
+            slot->fd = fd;
+            slot->first_byte = demo;
+            if (demo)
+                accepted++;
 
-        if (start_read(&clients[i]) == -1)
-        {
-            perror("aio_read");
-            close_client(&clients[i]);
+            /* Let both demo clients connect before reading either stream. */
+            if (bytewise && accepted == 1) {
+                first_client = slot;
+                continue;
+            }
+            if (bytewise && start_read(first_client, read_size) == -1) {
+                perror("aio_read");
+                return EXIT_FAILURE;
+            }
+            if (start_read(slot, read_size) == -1) {
+                perror("aio_read");
+                close_client(slot);
+                if (demo)
+                    return EXIT_FAILURE;
+            }
         }
     }
+    return EXIT_SUCCESS;
+}
 
-    close(listen_fd);
-    unlink(SOCKET_PATH);
+int main(int argc, char *argv[])
+{
+    struct sockaddr_un address;
+    int bytewise = argc > 1 && strcmp(argv[1], "--demo-bytewise") == 0;
+    int demo = bytewise || (argc > 1 && strcmp(argv[1], "--demo") == 0);
+    int path_arg = demo ? 2 : 1;
+    const char *path = argc > path_arg ? argv[path_arg] : SOCKET_PATH;
+    int listener;
+    int notification[2];
+    int status = EXIT_FAILURE;
 
-    return 1;
+    if (argc > path_arg + 1) {
+        fprintf(stderr, "Usage: %s [--demo | --demo-bytewise] [socket-path]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
+    if (make_address(&address, path) == -1) {
+        perror("socket path");
+        return EXIT_FAILURE;
+    }
+    listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listener == -1) {
+        perror("socket");
+        return EXIT_FAILURE;
+    }
+    if (bind(listener, (const struct sockaddr *)&address, sizeof(address)) == -1) {
+        perror("bind");
+        close(listener);
+        return EXIT_FAILURE;
+    }
+
+    if (pipe(notification) == -1) {
+        perror("pipe");
+    } else {
+        if (set_nonblocking(notification[1], 1) == -1 || set_nonblocking(listener, 1) == -1) {
+            perror("fcntl");
+        } else if (setup_signals(notification[1]) == -1) {
+            perror("signal handler");
+        } else if (listen(listener, MAX_CLIENTS) == -1) {
+            perror("listen");
+        } else {
+            fprintf(stderr, "Listening on %s\n", path);
+            status = serve(listener, notification[0], demo, bytewise);
+        }
+        close(notification[1]);
+        close(notification[0]);
+    }
+
+    close(listener);
+    if (unlink(path) == -1) {
+        perror("unlink socket");
+        return EXIT_FAILURE;
+    }
+    return status;
 }
