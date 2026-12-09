@@ -2,7 +2,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-LC_ALL=C exec perl - <<'PERL'
+LC_ALL=C exec perl - "$@" <<'PERL'
 use strict;
 use warnings;
 use File::Temp qw(tempdir);
@@ -10,6 +10,10 @@ use POSIX qw(_exit);
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
 
 $| = 1;
+my $buffered = @ARGV == 1 && $ARGV[0] eq '--buffered';
+die "Usage: sh benchmark.sh [--buffered]\n" if @ARGV && !$buffered;
+my $task32_mode = $buffered ? '--demo' : '--demo-bytewise';
+
 my $input_path = 'test100.txt';
 open my $input, '<:raw', $input_path or die "$input_path: $!\n";
 my $payload = do { local $/; <$input> };
@@ -110,7 +114,7 @@ for my $task (qw(task31 task32)) {
     system('make', 'server', 'client') == 0 or die "$task: make failed.\n";
     chdir '..' or die "chdir ..: $!\n";
 
-    my $mode = $task eq 'task31' ? '--demo' : '--demo-bytewise';
+    my $mode = $task eq 'task31' ? '--demo' : $task32_mode;
     my $elapsed = run_test($task, $mode);
     printf "OK, 2 clients x 100 bytes. Time: %.3f ms\n", $elapsed;
 }
